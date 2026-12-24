@@ -1,6 +1,6 @@
 <resources>
-    <string name="app_name">Toy Camera</string>
-    <string name="permission_text">Toy Camera needs the camera to take pictures. Photos stay on this phone.</string>
+    <string name="app_name">Perfectionist Camera</string>
+    <string name="permission_text">Perfectionist Camera needs the camera to take pictures. Photos stay on this phone.</string>
     <string name="permission_button">Allow camera</string>
     <string name="permission_settings">Open settings</string>
     <string name="unsupported">This camera does not allow manual exposure, so multi-exposure photos are not available.</string>

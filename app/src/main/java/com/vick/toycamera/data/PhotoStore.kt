@@ -19,9 +19,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Writes photos to Pictures/ToyCamera. No storage permission is needed for the app's own files. */
+/** Writes photos to Pictures/PerfectionistCamera. No storage permission is needed for the app's own files. */
 class PhotoStore(private val context: Context) {
-    fun newName(time: Date): String = "TOY_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(time)
+    fun newName(time: Date): String = "PERFECT_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(time)
 
     // Not the cache folder: the system may empty that while the user is still deciding.
     private val staged = File(context.filesDir, "pending")
@@ -92,7 +92,7 @@ class PhotoStore(private val context: Context) {
             setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp)
             setAttribute(ExifInterface.TAG_EXPOSURE_TIME, (exposure.timeNs / 1e9).toString())
             setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, exposure.iso.toString())
-            setAttribute(ExifInterface.TAG_SOFTWARE, "Toy Camera")
+            setAttribute(ExifInterface.TAG_SOFTWARE, "Perfectionist Camera")
             saveAttributes()
         }
     }
@@ -102,7 +102,7 @@ class PhotoStore(private val context: Context) {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "$name.jpg")
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/ToyCamera")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PerfectionistCamera")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
