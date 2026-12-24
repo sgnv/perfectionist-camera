@@ -23,6 +23,7 @@ object ExposurePlanner {
 
     /** EV steps with the normal exposure first, so the shot matches the moment of the press. */
     fun steps(range: EvRange, frames: Int): List<Double> = when (frames) {
+        1 -> listOf(0.0)
         5 -> listOf(0.0, -range.under / 2.0, -range.under.toDouble(), range.over / 2.0, range.over.toDouble())
         else -> listOf(0.0, -range.under.toDouble(), range.over.toDouble())
     }

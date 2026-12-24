@@ -100,7 +100,7 @@ private fun Review(shot: Shot, message: String?, actions: @Composable ColumnScop
                 }
             },
         ) {
-            val label = stringResource(if (showNormal) R.string.label_normal else R.string.label_merged)
+            val label = stringResource(if (!showNormal) R.string.label_merged else if (shot.stacked) R.string.label_single else R.string.label_normal)
             val image = remember(shot, showNormal) { (if (showNormal) shot.normal else shot.merged).asImageBitmap() }
             Image(
                 image, label,
@@ -118,12 +118,13 @@ private fun Review(shot: Shot, message: String?, actions: @Composable ColumnScop
             )
         }
         val warning = message ?: when {
-            shot.used == 1 -> stringResource(R.string.warn_single)
+            shot.single -> stringResource(R.string.warn_single)
             shot.dropped > 0 -> stringResource(R.string.warn_dropped, shot.dropped)
+            shot.focusDropped > 0 -> stringResource(R.string.warn_focus)
             else -> null
         }
         Text(
-            warning ?: stringResource(R.string.hold_compare),
+            warning ?: stringResource(if (shot.stacked) R.string.hold_compare_single else R.string.hold_compare),
             color = if (warning != null) MaterialTheme.colorScheme.primary else Color.LightGray,
             textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
         )

@@ -214,7 +214,7 @@ private fun Preview(model: CameraViewModel) {
                 view = this
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) { surface = s }
-                    override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) = Unit
+                    override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) = model.controller.fixPreviewSize(s)
                     override fun onSurfaceTextureUpdated(s: SurfaceTexture) = Unit
                     override fun onSurfaceTextureDestroyed(s: SurfaceTexture): Boolean {
                         surface = null
@@ -259,6 +259,7 @@ private fun Status(model: CameraViewModel) {
         val work = model.work
         val problem = model.problem
         val text = when {
+            work == Work.Scanning -> stringResource(R.string.finding_focus)
             work == Work.Capturing -> stringResource(R.string.hold_still)
             work is Work.Merging -> stringResource(R.string.merging, work.percent)
             work == Work.Saving -> stringResource(R.string.saving)
@@ -287,29 +288,41 @@ private fun Status(model: CameraViewModel) {
 @Composable
 private fun Controls(model: CameraViewModel, enabled: Boolean) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).alpha(if (enabled) 1f else 0.5f)) {
-        Setting(stringResource(R.string.range)) {
+        // A single shot has only the normal exposure.
+        val several = model.frames > 1
+        Setting(stringResource(R.string.range), Modifier.alpha(if (several) 1f else 0.4f)) {
             for (v in 0..3) {
-                Choice(if (v == 0) stringResource(R.string.range_auto) else "±$v", model.range == v, enabled) { model.chooseRange(v) }
+                Choice(if (v == 0) stringResource(R.string.range_auto) else "±$v", model.range == v, enabled && several) { model.chooseRange(v) }
             }
         }
         Setting(stringResource(R.string.frames)) {
-            for (v in listOf(3, 5)) Choice("$v", model.frames == v, enabled) { model.chooseFrames(v) }
+            for (v in listOf(1, 3, 5)) Choice("$v", model.frames == v, enabled) { model.chooseFrames(v) }
         }
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                .toggleable(model.keepOriginals, enabled, Role.Switch) { model.chooseOriginals(it) },
-            horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(stringResource(R.string.keep_originals), color = Color.White)
-            Switch(model.keepOriginals, null, enabled = enabled)
-        }
+        // Dimmed rather than hidden: hiding it would resize the preview each time the camera opens.
+        val canStack = model.status == CameraStatus.Ready && model.controller.canStackFocus
+        Toggle(
+            stringResource(R.string.all_in_focus), model.focusStack && canStack, enabled && canStack, model::chooseFocusStack,
+            Modifier.alpha(if (canStack) 1f else 0.4f),
+        )
+        Toggle(stringResource(R.string.keep_originals), model.keepOriginals, enabled, model::chooseOriginals)
     }
 }
 
 @Composable
-private fun Setting(label: String, choices: @Composable () -> Unit) {
+private fun Toggle(label: String, on: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit, modifier: Modifier = Modifier) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(on, enabled, Role.Switch, onValueChange = onChange),
+        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = Color.White)
+        Switch(on, null, enabled = enabled)
+    }
+}
+
+@Composable
+private fun Setting(label: String, modifier: Modifier = Modifier, choices: @Composable () -> Unit) {
+    Row(
+        modifier.fillMaxWidth().heightIn(min = 48.dp),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, color = Color.White)

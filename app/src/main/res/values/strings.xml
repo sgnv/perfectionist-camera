@@ -6,17 +6,21 @@
     <string name="unsupported">This camera does not allow manual exposure, so multi-exposure photos are not available.</string>
     <string name="camera_error">The camera could not be opened. Close other camera apps and try again.</string>
     <string name="retry">Try again</string>
+    <string name="finding_focus">Finding focus</string>
     <string name="hold_still">Hold still</string>
     <string name="merging">Merging %1$d%%</string>
     <string name="saving">Saving</string>
     <string name="range">Range</string>
     <string name="range_auto">Auto</string>
     <string name="frames">Shots</string>
+    <string name="all_in_focus">All in focus</string>
     <string name="keep_originals">Keep originals</string>
     <string name="shutter">Take photo</string>
     <string name="switch_camera">Switch camera</string>
     <string name="last_photo">View last photo</string>
     <string name="hold_compare">Press and hold the photo to see the normal exposure</string>
+    <string name="hold_compare_single">Press and hold the photo to see a single shot</string>
+    <string name="label_single">Single shot</string>
     <string name="label_normal">Normal exposure</string>
     <string name="label_merged">Merged</string>
     <string name="save">Save</string>
@@ -26,4 +30,5 @@
     <string name="save_failed">The photo could not be saved. Check free storage.</string>
     <string name="warn_dropped">%1$d shot(s) did not line up and were left out. Hold the phone steadier.</string>
     <string name="warn_single">The shots did not line up, so the normal exposure was used.</string>
+    <string name="warn_focus">Some focus distances did not line up, so parts may be blurred. Hold the phone steadier.</string>
 </resources>

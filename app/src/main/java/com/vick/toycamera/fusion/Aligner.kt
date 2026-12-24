@@ -25,6 +25,7 @@ data class Transform(val a: Double, val b: Double, val tx: Double, val ty: Doubl
  */
 object Aligner {
     private const val MAX_ROTATION = 0.06
+    private const val MAX_ZOOM = 0.1
     private const val MIN_SIMILARITY = 0.7
 
     class Pyramid(luma: Gray) {
@@ -35,22 +36,25 @@ object Aligner {
         }
     }
 
-    /** Returns null when the frames cannot be matched reliably. */
-    fun align(reference: Pyramid, source: Pyramid): Transform? {
+    /**
+     * Returns null when the frames cannot be matched reliably.
+     * [zoom] also looks for a difference in size, which appears when the lens focuses elsewhere.
+     */
+    fun align(reference: Pyramid, source: Pyramid, zoom: Boolean = false): Transform? {
         val top = reference.levels.lastIndex
         val sketch = minOf(2, top)
         // First on small copies. Then again with brightness matched only where the two frames overlap,
         // because scenery entering at the edges would otherwise throw the matching off.
         val (r0, s0) = matchTones(reference.levels[sketch], source.levels[sketch], reference, source, Transform.Identity)
         var t = coarseShift(r0.levels.last(), s0.levels.last())
-        t = refineDown(r0, s0, t, r0.levels.lastIndex, 0) ?: return null
+        t = refineDown(r0, s0, t, r0.levels.lastIndex, 0, zoom) ?: return null
 
         val scale = (1 shl sketch).toDouble()
         val fullShift = t.copy(tx = t.tx * scale, ty = t.ty * scale)
         val (ref, src) = matchTones(reference.levels[0], source.levels[0], reference, source, fullShift)
         // Half size is precise enough on large photos, because positions are found to a fraction of a pixel.
         val finest = if (ref.levels[1].width >= 1000) 1 else 0
-        t = refineDown(ref, src, t, sketch, finest) ?: return null
+        t = refineDown(ref, src, t, sketch, finest, zoom) ?: return null
         if (finest == 1) t = t.copy(tx = t.tx * 2, ty = t.ty * 2)
 
         val full = ref.levels[0]
@@ -62,11 +66,11 @@ object Aligner {
     }
 
     /** Refines [start], given in pixels of level [from], and returns it in pixels of level [to]. */
-    private fun refineDown(ref: Pyramid, src: Pyramid, start: Transform, from: Int, to: Int): Transform? {
+    private fun refineDown(ref: Pyramid, src: Pyramid, start: Transform, from: Int, to: Int, zoom: Boolean): Transform? {
         var t = start
         for (level in from downTo to) {
             if (level != from) t = t.copy(tx = t.tx * 2, ty = t.ty * 2)
-            t = refine(ref.levels[level], src.levels[level], t, 20) ?: return null
+            t = refine(ref.levels[level], src.levels[level], t, 20, zoom) ?: return null
         }
         return t
     }
@@ -160,7 +164,7 @@ object Aligner {
     }
 
     /** Gauss-Newton minimisation of the brightness difference; large differences (movement) are played down. */
-    private fun refine(ref: Gray, src: Gray, start: Transform, iterations: Int): Transform? {
+    private fun refine(ref: Gray, src: Gray, start: Transform, iterations: Int, zoom: Boolean): Transform? {
         var t = start
         val w = ref.width
         val h = ref.height
@@ -170,9 +174,9 @@ object Aligner {
         val step = if (w >= 1500) 3 else 1
         val rows = (h - 2) / step
         repeat(iterations) {
-            val total = DoubleArray(9)
+            val total = DoubleArray(14)
             Parallel.rows(rows) { from, to ->
-                val s = DoubleArray(9)
+                val s = DoubleArray(14)
                 for (row in from until to) {
                     val y = 1 + row * step
                     val ry = y - cy
@@ -208,17 +212,54 @@ object Aligner {
                         s[6] -= k * gr * e
                         s[7] -= k * gx * e
                         s[8] -= k * gy * e
+                        if (zoom) {
+                            val gz = gx * rx + gy * ry
+                            s[9] += k * gz * gz
+                            s[10] += k * gz * gr
+                            s[11] += k * gz * gx
+                            s[12] += k * gz * gy
+                            s[13] -= k * gz * e
+                        }
                     }
                 }
                 synchronized(total) { for (n in s.indices) total[n] += s[n] }
             }
-            val d = solve(total) ?: return t
+            val d = (if (zoom) solveWithZoom(total) else solve(total)) ?: return t
             val b = t.b + d[0]
             if (abs(b) > 2 * MAX_ROTATION || abs(d[1]) > w * 0.1 || abs(d[2]) > w * 0.1) return null
-            t = Transform(sqrt(1 - b * b), b, t.tx + d[1], t.ty + d[2])
-            if (abs(d[0]) * w / 2 < 0.01 && abs(d[1]) < 0.01 && abs(d[2]) < 0.01) return t
+            val a = if (zoom) t.a + d[3] else sqrt(1 - b * b)
+            if (abs(a - 1) > MAX_ZOOM) return null
+            t = Transform(a, b, t.tx + d[1], t.ty + d[2])
+            if ((!zoom || abs(d[3]) * w / 2 < 0.01) && abs(d[0]) * w / 2 < 0.01 && abs(d[1]) < 0.01 && abs(d[2]) < 0.01) return t
         }
         return t
+    }
+
+    /** Like [solve], with the size change as a fourth unknown. Gaussian elimination with pivoting. */
+    private fun solveWithZoom(s: DoubleArray): DoubleArray? {
+        val m = arrayOf(
+            doubleArrayOf(s[0], s[1], s[2], s[10], s[6]),
+            doubleArrayOf(s[1], s[3], s[4], s[11], s[7]),
+            doubleArrayOf(s[2], s[4], s[5], s[12], s[8]),
+            doubleArrayOf(s[10], s[11], s[12], s[9], s[13]),
+        )
+        // Rotation and size are in radians, shifts in pixels; bring all to a similar scale first.
+        val unit = DoubleArray(4) { sqrt(m[it][it]) }
+        if (unit.any { !(it > 0) }) return null
+        for (i in 0..3) {
+            for (j in 0..3) m[i][j] /= unit[i] * unit[j]
+            m[i][4] /= unit[i]
+        }
+        for (c in 0..3) {
+            val pivot = (c..3).maxBy { abs(m[it][c]) }
+            if (abs(m[pivot][c]) < 1e-6) return null
+            m[c] = m[pivot].also { m[pivot] = m[c] }
+            for (i in 0..3) if (i != c) {
+                val f = m[i][c] / m[c][c]
+                for (j in c..4) m[i][j] -= f * m[c][j]
+            }
+        }
+        return DoubleArray(4) { m[it][4] / m[it][it] / unit[it] }
     }
 
     /** Solves the symmetric 3x3 system by Cramer's rule; null when the picture has no usable structure. */

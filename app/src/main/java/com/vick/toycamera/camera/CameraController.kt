@@ -51,6 +51,7 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
     @Volatile private var session: CameraCaptureSession? = null
     private var photoReader: ImageReader? = null
     private var meterReader: ImageReader? = null
+    private var previewTexture: SurfaceTexture? = null
     private var previewSurface: Surface? = null
     @Volatile private var info: Info? = null
     @Volatile private var lastResult: TotalCaptureResult? = null
@@ -60,6 +61,11 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
     private var zoom = 1f
     @Volatile private var burst: Burst? = null
     @Volatile private var focusWait: CompletableDeferred<Unit>? = null
+    /** Lens position in diopters while the app moves the lens itself; null leaves it to autofocus. */
+    private var lensAt: Float? = null
+    private var lensWait: CompletableDeferred<Unit>? = null
+    private var lensFrames = 0
+    private var scan: Scan? = null
 
     private class Info(val id: String, val c: CC) {
         val facingFront = c[CC.LENS_FACING] == CC.LENS_FACING_FRONT
@@ -78,14 +84,38 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
         val touchAe = (c[CC.CONTROL_MAX_REGIONS_AE] ?: 0) > 0
         val presetCurve = c[CC.TONEMAP_AVAILABLE_TONE_MAP_MODES]
             ?.contains(CameraMetadata.TONEMAP_MODE_PRESET_CURVE) == true
+        val nearestFocus = c[CC.LENS_INFO_MINIMUM_FOCUS_DISTANCE] ?: 0f
+        val movableLens = nearestFocus > 0 && CaptureRequest.CONTROL_AF_MODE_OFF in afModes &&
+            CaptureRequest.LENS_FOCUS_DISTANCE in c.availableCaptureRequestKeys
         val zoomRange = if (Build.VERSION.SDK_INT >= 30) c[CC.CONTROL_ZOOM_RATIO_RANGE] else null
         val yuvSizes: List<Size> = c[CC.SCALER_STREAM_CONFIGURATION_MAP]!!
             .getOutputSizes(ImageFormat.YUV_420_888).filter { it.width * 3 == it.height * 4 }
         val photoSize: Size? = yuvSizes.filter { it.width.toLong() * it.height <= 13_000_000 }.maxByOrNull { it.width }
-        val meterSize: Size? = yuvSizes.filter { it.width >= 320 }.minByOrNull { it.width }
+        val meterSize: Size? = yuvSizes.filter { it.width >= 640 }.minByOrNull { it.width }
         val previewSize: Size? = c[CC.SCALER_STREAM_CONFIGURATION_MAP]!!.getOutputSizes(SurfaceTexture::class.java)
             .filter { it.width * 3 == it.height * 4 && it.height <= 1080 }.maxByOrNull { it.width }
     }
+
+    /** Small pictures taken while the lens sweeps through its range. */
+    private class Scan(val count: Int) {
+        val tiles = HashMap<Long, FloatArray>()
+        /** Lens position per frame, or null when the lens may have been moving. */
+        val positions = HashMap<Long, Float?>()
+        var failed = 0
+        val done = CompletableDeferred<Unit>()
+
+        fun check() {
+            if (positions.size + failed >= count && tiles.keys.containsAll(positions.keys)) done.complete(Unit)
+        }
+
+        fun samples() = positions.mapNotNull { (time, at) ->
+            val t = tiles[time]
+            if (at == null || t == null) null else FocusSample(at, t)
+        }
+    }
+
+    /** What the light meter said; shared by all frames that are merged together. */
+    private class Metered(val base: Exposure, val boost: Int)
 
     private class Burst(val evs: List<Double>, val base: Exposure) {
         val images = HashMap<Long, YuvImageData>()
@@ -104,6 +134,11 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
 
     val zoomRange: ClosedFloatingPointRange<Float>
         get() = info?.zoomRange?.let { it.lower..it.upper } ?: 1f..1f
+
+    /** Whether the lens can be moved to a chosen distance. */
+    val canStackFocus: Boolean get() = info?.movableLens == true
+
+    val photoPixels: Int get() = info?.photoSize?.let { it.width * it.height } ?: 0
 
     private fun idFor(front: Boolean): String? = try {
         manager.cameraIdList.firstOrNull {
@@ -135,11 +170,12 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
                     return@post onStatus(CameraStatus.Unsupported)
                 }
                 info = i
-                texture.setDefaultBufferSize(preview.width, preview.height)
+                previewTexture = texture
+                fixPreviewSize(texture)
                 previewSurface = Surface(texture)
                 photoReader = ImageReader.newInstance(i.photoSize.width, i.photoSize.height, ImageFormat.YUV_420_888, 6)
                     .apply { setOnImageAvailableListener(::onPhoto, handler) }
-                meterReader = ImageReader.newInstance(i.meterSize.width, i.meterSize.height, ImageFormat.YUV_420_888, 2)
+                meterReader = ImageReader.newInstance(i.meterSize.width, i.meterSize.height, ImageFormat.YUV_420_888, 4)
                     .apply { setOnImageAvailableListener(::onMeter, handler) }
                 Log.i(TAG, "camera $id photo=${i.photoSize} preview=$preview limits=${i.limits}")
                 manager.openCamera(id, executor, object : CameraDevice.StateCallback() {
@@ -170,6 +206,15 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
         }
     }
 
+    /**
+     * Gives the preview buffer the camera's size again. TextureView changes it to its own size whenever it is
+     * resized, and a session set up with that size shows a stretched picture. Safe to call from any thread.
+     */
+    fun fixPreviewSize(texture: SurfaceTexture) {
+        val size = info?.previewSize ?: return
+        texture.setDefaultBufferSize(size.width, size.height)
+    }
+
     fun close() {
         handler.post {
             generation++
@@ -189,6 +234,11 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
     private fun closeNow() {
         burst?.done?.completeExceptionally(IOException("Camera closed"))
         burst = null
+        scan?.done?.complete(Unit)
+        scan = null
+        lensWait?.complete(Unit)
+        lensWait = null
+        lensAt = null
         session = null
         device?.close()
         device = null
@@ -198,6 +248,7 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
         meterReader = null
         previewSurface?.release()
         previewSurface = null
+        previewTexture = null
         lastResult = null
         histogram = null
         regions = null
@@ -223,6 +274,8 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
     }
 
     private fun createSession(camera: CameraDevice, run: Int) {
+        // The view may have been resized while the camera was opening.
+        previewTexture?.let(::fixPreviewSize)
         val outputs = listOf(previewSurface!!, meterReader!!.surface, photoReader!!.surface).map { OutputConfiguration(it) }
         camera.createCaptureSession(
             SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, executor,
@@ -259,7 +312,13 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
         val i = info!!
         b[CaptureRequest.CONTROL_MODE] = CaptureRequest.CONTROL_MODE_AUTO
         val touch = regions
-        if (touch != null && i.touchAf) {
+        val lens = lensAt
+        if (lens != null) {
+            b[CaptureRequest.CONTROL_AF_MODE] = CaptureRequest.CONTROL_AF_MODE_OFF
+            b[CaptureRequest.LENS_FOCUS_DISTANCE] = lens
+            // Keeps the colours the same from one focus distance to the next.
+            b[CaptureRequest.CONTROL_AWB_LOCK] = true
+        } else if (touch != null && i.touchAf) {
             b[CaptureRequest.CONTROL_AF_MODE] = CaptureRequest.CONTROL_AF_MODE_AUTO
             b[CaptureRequest.CONTROL_AF_REGIONS] = touch
         } else if (i.continuousAf) {
@@ -286,10 +345,28 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
             if (af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED || af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {
                 focusWait?.complete(Unit)
             }
+            val lens = lensAt
+            if (lens != null && request[CaptureRequest.LENS_FOCUS_DISTANCE] == lens) {
+                // The first frames may still carry the state from before the move.
+                if (++lensFrames >= 4 && isStill(result)) lensWait?.complete(Unit)
+            }
         }
     }
 
+    /** Not every phone reports the lens state; those that do not are taken at their word. */
+    private fun isStill(result: TotalCaptureResult) =
+        (result[CaptureResult.LENS_STATE] ?: CaptureResult.LENS_STATE_STATIONARY) == CaptureResult.LENS_STATE_STATIONARY
+
     private fun onMeter(reader: ImageReader) {
+        val scanning = scan
+        if (scanning != null) {
+            // Every picture counts here, not just the latest.
+            reader.acquireNextImage()?.use {
+                scanning.tiles[it.timestamp] = FocusPlanner.sharpness(plane(it.planes[0], it.width, it.height), it.width, it.height)
+                scanning.check()
+            }
+            return
+        }
         val image = reader.acquireLatestImage() ?: return
         image.use {
             if (meterTick++ % 4 != 0) return
@@ -349,10 +426,132 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
     /** Takes one frame per EV step, back to back. The first step must be 0. */
     suspend fun capture(evs: List<Double>): List<CapturedFrame> {
         lockFocus()
+        try {
+            return runBurst(evs, null)
+        } finally {
+            handler.post { unlockFocus() }
+        }
+    }
+
+    /**
+     * Finds the distances at which there is something to see, then takes one frame per EV step at each.
+     * The first group is the one focused where the camera was already focused. A flat scene gives one group.
+     */
+    suspend fun captureAllInFocus(evs: List<Double>, mostDistances: Int, onScanned: () -> Unit): List<List<CapturedFrame>> {
+        lockFocus()
+        val metered = lastResult?.let(::meter)
+        // Autofocus can report going closer than the lens may be sent by hand.
+        val current = lastResult?.get(CaptureResult.LENS_FOCUS_DISTANCE)?.coerceIn(0f, info?.nearestFocus ?: 0f)
+        try {
+            if (metered == null || current == null || !canStackFocus) return listOf(runBurst(evs, null))
+            val distances = findDistances(metered, current, mostDistances)
+            Log.i(TAG, "focus at $current, using $distances")
+            onScanned()
+            return distances.map {
+                moveLens(it)
+                runBurst(evs, metered)
+            }
+        } finally {
+            handler.post {
+                lensAt = null
+                lensWait = null
+                scan = null
+                unlockFocus(moved = true)
+            }
+        }
+    }
+
+    private suspend fun findDistances(metered: Metered, current: Float, most: Int): List<Float> {
+        val started = CompletableDeferred<Scan?>()
+        handler.post {
+            started.complete(try {
+                startScan(metered)
+            } catch (e: Exception) {
+                Log.w(TAG, "focus scan failed", e)
+                scan = null
+                null
+            })
+        }
+        val running = started.await() ?: return listOf(current)
+        withTimeoutOrNull(5_000) { running.done.await() }
+        val plan = CompletableDeferred<List<Float>>()
+        handler.post {
+            if (scan === running) scan = null
+            val i = info
+            val samples = running.samples()
+            Log.i(TAG, "focus scan usable at ${samples.map { it.distance }.sorted()}")
+            val focal = i?.c?.get(CC.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+            val aperture = i?.c?.get(CC.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()
+            val sensor = i?.c?.get(CC.SENSOR_INFO_PHYSICAL_SIZE)?.width
+            val photo = i?.photoSize?.width
+            val tolerance = if (focal != null && aperture != null && sensor != null && photo != null) {
+                FocusPlanner.tolerance(focal, aperture, sensor, photo, zoom)
+            } else {
+                0.5f
+            }
+            // After a touch the user has already said what matters most.
+            plan.complete(FocusPlanner.plan(samples, current, regions != null, tolerance, most))
+        }
+        return plan.await()
+    }
+
+    private fun startScan(metered: Metered): Scan {
+        val i = checkNotNull(info)
+        val s = checkNotNull(session)
+        // Short enough that the sweep is quick and hand movement does not blur it.
+        val usual = metered.base
+        val time = minOf(usual.timeNs, 1_000_000_000L / 30)
+        val iso = usual.iso.toDouble() * usual.timeNs / time
+        val exposure = ExposurePlanner.expose(Exposure(time, iso.toInt()), 0.0, i.limits!!)
+        val requests = FocusPlanner.scanSteps(i.nearestFocus).flatMapIndexed { n, distance ->
+            // The lens does not move in step with the frames: on some phones it is two frames early, on others late.
+            // So only frames in the middle of each step are used; two, because a busy phone sometimes drops one. Getting to the first step takes longer.
+            val repeats = if (n == 0) 8 else 5
+            List(repeats) { turn ->
+                previewRequest().apply {
+                    this[CaptureRequest.CONTROL_AF_MODE] = CaptureRequest.CONTROL_AF_MODE_OFF
+                    this[CaptureRequest.LENS_FOCUS_DISTANCE] = distance
+                    setExposure(this, exposure)
+                    setTag(turn == repeats - 4 || turn == repeats - 3)
+                }.build()
+            }
+        }
+        val running = Scan(requests.size)
+        // Stops ordinary preview frames from slipping in between and moving the lens back.
+        s.stopRepeating()
+        scan = running
+        s.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(cs: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                val time = result[CaptureResult.SENSOR_TIMESTAMP]!!
+                running.positions[time] = if (request.tag == true) result[CaptureResult.LENS_FOCUS_DISTANCE] else null
+                running.check()
+            }
+
+            override fun onCaptureFailed(cs: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+                running.failed++
+                running.check()
+            }
+        }, handler)
+        return running
+    }
+
+    private suspend fun moveLens(distance: Float) {
+        val wait = CompletableDeferred<Unit>()
+        handler.post {
+            lensAt = distance
+            lensWait = wait
+            lensFrames = 0
+            guard { startPreview() }
+        }
+        // If the lens never reports that it stopped, it has had plenty of time by then.
+        withTimeoutOrNull(1_000) { wait.await() }
+    }
+
+    private suspend fun runBurst(evs: List<Double>, metered: Metered?): List<CapturedFrame> {
         val b = CompletableDeferred<Burst>()
         handler.post {
             try {
-                b.complete(startBurst(evs))
+                b.complete(startBurst(evs, metered ?: meter(checkNotNull(lastResult) { "No metering yet" })))
             } catch (e: Exception) {
                 burst = null
                 b.completeExceptionally(IOException("Burst could not start", e))
@@ -364,10 +563,7 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
         } catch (e: TimeoutCancellationException) {
             throw IOException("Burst timed out", e)
         } finally {
-            handler.post {
-                if (burst === running) burst = null
-                unlockFocus()
-            }
+            handler.post { if (burst === running) burst = null }
         }
     }
 
@@ -395,9 +591,17 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
         focusWait = null
     }
 
-    private fun unlockFocus() {
+    /** [moved] means the lens is no longer where the user's touch put it. */
+    private fun unlockFocus(moved: Boolean = false) {
         val s = session ?: return
         guard {
+            if (moved && regions != null && info?.touchAf == true) {
+                startPreview()
+                s.capture(previewRequest().apply {
+                    this[CaptureRequest.CONTROL_AF_TRIGGER] = CaptureRequest.CONTROL_AF_TRIGGER_START
+                }.build(), previewCallback, handler)
+                return
+            }
             if (regions == null && info?.continuousAf == true) {
                 s.capture(previewRequest().apply {
                     this[CaptureRequest.CONTROL_AF_TRIGGER] = CaptureRequest.CONTROL_AF_TRIGGER_CANCEL
@@ -407,40 +611,48 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
         }
     }
 
-    private fun startBurst(evs: List<Double>): Burst {
+    private fun meter(result: TotalCaptureResult): Metered {
+        // Some phones brighten after the sensor; count that as ISO.
+        val boost = result[CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST] ?: 100
+        return Metered(Exposure(result[CaptureResult.SENSOR_EXPOSURE_TIME]!!, result[CaptureResult.SENSOR_SENSITIVITY]!! * boost / 100), boost)
+    }
+
+    private fun setExposure(b: CaptureRequest.Builder, e: Exposure) {
+        b[CaptureRequest.CONTROL_AE_MODE] = CaptureRequest.CONTROL_AE_MODE_OFF
+        b[CaptureRequest.SENSOR_EXPOSURE_TIME] = e.timeNs
+        b[CaptureRequest.SENSOR_SENSITIVITY] = e.iso
+        b[CaptureRequest.SENSOR_FRAME_DURATION] = 0L
+        if (CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST in info!!.c.availableCaptureRequestKeys) {
+            b[CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST] = 100
+        }
+        b[CaptureRequest.CONTROL_AWB_LOCK] = true
+    }
+
+    private fun startBurst(evs: List<Double>, metered: Metered): Burst {
         val i = checkNotNull(info)
         val s = checkNotNull(session)
-        val metered = checkNotNull(lastResult) { "No metering yet" }
         val limits = i.limits!!
-        // Some phones brighten after the sensor; count that as ISO.
-        val boost = metered[CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST] ?: 100
-        val base = Exposure(metered[CaptureResult.SENSOR_EXPOSURE_TIME]!!, metered[CaptureResult.SENSOR_SENSITIVITY]!! * boost / 100)
+        val base = metered.base
         val b = Burst(evs, ExposurePlanner.expose(base, 0.0, limits))
-        val hasBoost = CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST in i.c.availableCaptureRequestKeys
         val requests = evs.mapIndexed { n, ev ->
             val e = ExposurePlanner.expose(base, ev, limits)
             device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(photoReader!!.surface)
                 applyCommon(this)
-                this[CaptureRequest.CONTROL_AE_MODE] = CaptureRequest.CONTROL_AE_MODE_OFF
-                this[CaptureRequest.SENSOR_EXPOSURE_TIME] = e.timeNs
-                this[CaptureRequest.SENSOR_SENSITIVITY] = e.iso
-                this[CaptureRequest.SENSOR_FRAME_DURATION] = 0L
-                if (hasBoost) this[CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST] = 100
-                this[CaptureRequest.CONTROL_AWB_LOCK] = true
+                setExposure(this, e)
                 setTag(n)
             }.build()
         }
         burst = b
-        Log.i(TAG, "burst metered=$base boost=$boost evs=$evs")
+        Log.i(TAG, "burst metered=$base boost=${metered.boost} lens=$lensAt evs=$evs")
         s.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(cs: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                 val got = Exposure(result[CaptureResult.SENSOR_EXPOSURE_TIME]!!, result[CaptureResult.SENSOR_SENSITIVITY]!!)
                 val n = request.tag as Int
                 val time = result[CaptureResult.SENSOR_TIMESTAMP]!!
-                Log.i(TAG, "frame $n wanted ev=%.2f asked=%d/%d got=%d/%d actual ev=%.2f t=%dms".format(
+                Log.i(TAG, "frame $n wanted ev=%.2f asked=%d/%d got=%d/%d actual ev=%.2f lens=%s t=%dms".format(
                     evs[n], request[CaptureRequest.SENSOR_EXPOSURE_TIME], request[CaptureRequest.SENSOR_SENSITIVITY],
-                    got.timeNs, got.iso, got.evFrom(b.base), time / 1_000_000))
+                    got.timeNs, got.iso, got.evFrom(b.base), result[CaptureResult.LENS_FOCUS_DISTANCE], time / 1_000_000))
                 b.results[time] = n to got
                 b.check()
             }

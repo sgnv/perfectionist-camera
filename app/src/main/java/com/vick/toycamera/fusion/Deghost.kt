@@ -28,11 +28,34 @@ internal object Deghost {
                 diff[i] = ((e - LOW) / (HIGH - LOW)).coerceIn(0f, 1f)
             }
         }
+        return spread(diff, w, h, grow = 4, blur = 3)
+    }
+
+    /**
+     * Like [agreement] for frames of equal brightness that are focused at different distances.
+     * A spot only counts as different when no amount of blur on either frame explains it.
+     */
+    fun agreementDespiteBlur(reference: Plane, frame: Plane): Plane {
+        val w = reference.width
+        val h = reference.height
+        val r = boxBlur(reference.data, w, h, 1)
+        val f = boxBlur(frame.data, w, h, 1)
+        val least = FloatArray(w * h) { abs(r[it] - f[it]) }
+        for (radius in intArrayOf(1, 2, 3, 5)) {
+            val rb = boxBlur(r, w, h, radius)
+            val fb = boxBlur(f, w, h, radius)
+            for (i in least.indices) least[i] = minOf(least[i], abs(rb[i] - f[i]), abs(r[i] - fb[i]))
+        }
+        for (i in least.indices) least[i] = ((least[i] - LOW) / (HIGH - LOW)).coerceIn(0f, 1f)
+        return Plane(w, h, spread(least, w, h, grow = 5, blur = 1))
+    }
+
+    /** Turns differences into agreement, covering the whole outline of whatever moved. */
+    private fun spread(diff: FloatArray, w: Int, h: Int, grow: Int, blur: Int): FloatArray {
         // Erode single-pixel misalignment along edges, then grow what is left past the object's outline.
-        val solid = filter3(diff, w, h, max = false)
-        var grown = solid
-        repeat(4) { grown = filter3(grown, w, h, max = true) }
-        val soft = boxBlur(grown, w, h, 3)
+        var grown = filter3(diff, w, h, max = false)
+        repeat(grow) { grown = filter3(grown, w, h, max = true) }
+        val soft = boxBlur(grown, w, h, blur)
         for (i in soft.indices) soft[i] = 1f - soft[i]
         return soft
     }
