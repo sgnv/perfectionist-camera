@@ -16,7 +16,10 @@ import com.vick.toycamera.camera.CameraController
 import com.vick.toycamera.camera.CameraStatus
 import com.vick.toycamera.camera.CapturedFrame
 import com.vick.toycamera.camera.EvRange
+import com.vick.toycamera.camera.Exposure
 import com.vick.toycamera.camera.ExposurePlanner
+import com.vick.toycamera.camera.TakePicker
+import com.vick.toycamera.data.EyeCheck
 import com.vick.toycamera.data.FrameSpool
 import com.vick.toycamera.data.PhotoStore
 import com.vick.toycamera.fusion.ExposureFusion
@@ -28,13 +31,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.Date
 import java.util.Locale
 
 sealed interface Work {
     data object Idle : Work
     data object Scanning : Work
-    data object Capturing : Work
+    /** [take] counts from 1. */
+    data class Capturing(val take: Int = 1, val takes: Int = 1) : Work
+    data object Checking : Work
     data class Merging(val percent: Int) : Work
     data object Saving : Work
 }
@@ -54,11 +60,28 @@ class Shot(
     val stacked: Boolean,
 )
 
+class ParkedFrame(val read: () -> YuvImageData, val exposure: Exposure, val ev: Double)
+
+/** One complete photo, not merged yet. The frames wait on disk, the normal exposure first. */
+class Take(val preview: Bitmap, val frames: List<ParkedFrame>, val time: Date)
+
+/** Several photos from one press, of which the user keeps one. */
+class Choice(val takes: List<Take>, val rotation: Int, val verdict: TakePicker.Verdict) {
+    /** The photo to show first. */
+    var current = verdict.best
+    /** With a single exposure there is nothing to merge, so the chosen photo is saved right away. */
+    val direct = takes[0].frames.size == 1
+}
+
+private class ParkingFailed(cause: Exception) : Exception(cause)
+
 class CameraViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
     // Files left over from a review that never finished, for example because the app was killed.
     private val store = PhotoStore(app).apply { clearStaged() }
     private val spool = FrameSpool(File(app.cacheDir, "frames")).apply { clear() }
+    // Not the cache folder: the system may empty that while the user is still choosing.
+    private val takeSpool = FrameSpool(File(app.filesDir, "takes")).apply { clear() }
     val controller = CameraController(app) { s -> viewModelScope.launch { status = s } }
 
     var status by mutableStateOf(CameraStatus.Closed)
@@ -69,6 +92,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         private set
     /** A new photo waiting for the user to save or discard it. */
     var pending by mutableStateOf<Shot?>(null)
+        private set
+    /** Photos to choose from. Stays set while the chosen one is [pending], so that another can be chosen instead. */
+    var choosing by mutableStateOf<Choice?>(null)
         private set
     /** The last photo that was saved. */
     var lastShot by mutableStateOf<Shot?>(null)
@@ -88,6 +114,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     /** Whether to combine several focus distances. Has no effect when the lens cannot be moved. */
     var focusStack by mutableStateOf(prefs.getBoolean("focusStack", false))
         private set
+    /** Whether to take several photos to choose from. Has no effect while combining focus distances. */
+    var avoidBlinks by mutableStateOf(prefs.getBoolean("avoidBlinks", false))
+        private set
     var keepOriginals by mutableStateOf(prefs.getBoolean("originals", false))
         private set
 
@@ -99,6 +128,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun chooseRange(value: Int) { range = value; prefs.edit { putInt("range", value) } }
     fun chooseFrames(value: Int) { frames = value; prefs.edit { putInt("frames", value) } }
     fun chooseFocusStack(value: Boolean) { focusStack = value; prefs.edit { putBoolean("focusStack", value) } }
+    fun chooseAvoidBlinks(value: Boolean) { avoidBlinks = value; prefs.edit { putBoolean("avoidBlinks", value) } }
     fun chooseOriginals(value: Boolean) { keepOriginals = value; prefs.edit { putBoolean("originals", value) } }
 
     fun start(surface: SurfaceTexture) {
@@ -130,17 +160,22 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun shoot() {
         if (work != Work.Idle || status != CameraStatus.Ready) return
         val stack = focusStack && controller.canStackFocus
-        work = if (stack) Work.Scanning else Work.Capturing
+        val several = avoidBlinks && !stack
+        work = if (stack) Work.Scanning else Work.Capturing()
         problem = null
         val rotation = controller.photoRotation(deviceDegrees)
         viewModelScope.launch {
             try {
                 val span = if (range == 0) controller.suggestedRange() else EvRange(range, range)
                 val time = Date()
+                val steps = ExposurePlanner.steps(span, frames)
+                if (several) {
+                    takeSeveral(steps, rotation)
+                    return@launch
+                }
                 val captured = try {
-                    val steps = ExposurePlanner.steps(span, frames)
                     if (stack) {
-                        controller.captureAllInFocus(steps, mostDistances(steps.size)) { work = Work.Capturing }
+                        controller.captureAllInFocus(steps, mostDistances(steps.size)) { work = Work.Capturing() }
                     } else {
                         listOf(controller.capture(steps))
                     }.mapTo(ArrayList()) { it.toMutableList() }
@@ -152,19 +187,114 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
                 work = Work.Merging(0)
-                withContext(Dispatchers.Default) { process(captured, time, rotation) }
+                pending = withContext(Dispatchers.Default) { process(captured, time, rotation) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 // Includes running out of memory: tell the user instead of closing the app.
                 Log.e(TAG, "processing failed", e)
                 store.clearStaged()
+                takeSpool.clear()
                 problem = Problem.Save
             } finally {
                 spool.clear()
                 work = Work.Idle
             }
         }
+    }
+
+    /** Takes [TAKES] photos and lets the user choose. */
+    private suspend fun takeSeveral(steps: List<Double>, rotation: Int) {
+        val shots = mutableListOf<Pair<Date, List<ParkedFrame>>>()
+        var time = Date()
+        try {
+            controller.captureTakes(steps, TAKES, onStart = {
+                time = Date()
+                work = Work.Capturing(it + 1, TAKES)
+            }) { captured ->
+                shots += time to withContext(Dispatchers.IO) {
+                    try {
+                        captured.map { ParkedFrame(takeSpool.park(it.image, keep = true), it.exposure, it.ev) }
+                    } catch (e: IOException) {
+                        throw ParkingFailed(e)
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ParkingFailed) {
+            // Most likely the storage is full, which is a different message than a camera failure.
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "capture failed", e)
+            takeSpool.clear()
+            problem = Problem.Capture
+            return
+        }
+        work = Work.Checking
+        choosing = withContext(Dispatchers.Default) {
+            // Large enough to judge the eyes when zoomed in.
+            val takes = shots.map { (time, frames) -> Take(store.preview(frames[0].read(), rotation, 2600), frames, time) }
+            val verdict = TakePicker.pick(EyeCheck.look(takes.map { it.preview }))
+            Log.i(TAG, "takes=${takes.size} closed=${verdict.closed} best=${verdict.best}")
+            Choice(takes, rotation, verdict)
+        }
+    }
+
+    /** Merges photo [n] of the ones being chosen from, or saves it if there is nothing to merge. */
+    fun useTake(n: Int) {
+        val choice = choosing ?: return
+        if (work != Work.Idle) return
+        choice.current = n
+        work = if (choice.direct) Work.Saving else Work.Merging(0)
+        problem = null
+        viewModelScope.launch {
+            try {
+                val shot = withContext(Dispatchers.Default) {
+                    val take = choice.takes[n]
+                    // No reference to the frames is kept here, so the merge can free each one as it goes.
+                    process(mutableListOf(take.frames.mapTo(ArrayList()) { CapturedFrame(it.read(), it.exposure, it.ev) }), take.time, choice.rotation)
+                }
+                if (choice.direct) publish(shot) else pending = shot
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.e(TAG, "processing failed", e)
+                store.clearStaged()
+                problem = Problem.Save
+            } finally {
+                work = Work.Idle
+            }
+        }
+    }
+
+    /** Goes back from the merged photo to the ones it was chosen from. */
+    fun chooseAnother() {
+        if (work != Work.Idle || choosing == null) return
+        pending = null
+        problem = null
+        store.clearStaged()
+    }
+
+    private suspend fun publish(shot: Shot) {
+        try {
+            withContext(Dispatchers.IO) { store.publishStaged(shot.files) }
+            lastShot = shot
+            pending = null
+            forgetTakes()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "saving failed", e)
+            // Keeps what is left to save, so that trying again makes no duplicates.
+            pending = shot
+            problem = Problem.Save
+        }
+    }
+
+    private fun forgetTakes() {
+        choosing = null
+        takeSpool.clear()
     }
 
     fun savePending() {
@@ -174,25 +304,20 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         problem = null
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { store.publishStaged(shot.files) }
-                lastShot = shot
-                pending = null
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "saving failed", e)
-                problem = Problem.Save
+                publish(shot)
             } finally {
                 work = Work.Idle
             }
         }
     }
 
+    /** Throws away the new photo, along with any others it was chosen from. */
     fun discardPending() {
         if (work != Work.Idle) return
         pending = null
         problem = null
         store.clearStaged()
+        forgetTakes()
     }
 
     /** As many focus distances as fit in memory while shooting, at most three. */
@@ -209,7 +334,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** [captured] has one group per focus distance, each with the normal exposure first. */
-    private fun process(captured: MutableList<MutableList<CapturedFrame>>, time: Date, rotation: Int) {
+    private fun process(captured: MutableList<MutableList<CapturedFrame>>, time: Date, rotation: Int): Shot {
         val name = store.newName(time)
         val exposure = captured[0][0].exposure
         val normal = store.preview(captured[0][0].image, rotation)
@@ -240,7 +365,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         for (n in 0 until groups) {
             val images = waiting.removeFirst().mapTo(ArrayList()) { it() }
             val r = ExposureFusion.merge(images, anchor = groups == 1) {
-                work = Work.Merging(if (groups == 1) it else (n * 100 + it) * 7 / (groups * 10))
+                if (groups * shots > 1) work = Work.Merging(if (groups == 1) it else (n * 100 + it) * 7 / (groups * 10))
             }
             dropped += r.droppedFrames
             if (n == 0) single = shots > 1 && r.usedFrames == 1
@@ -261,13 +386,16 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val merged = store.stage(image, name, rotation, time, exposure)
         // First, so it is the one that gets saved if storage runs out halfway.
         files.add(0, merged)
-        pending = Shot(store.fullSize(merged, rotation), normal, files, dropped, focusDropped, single && !stacked, stacked)
         Log.i(TAG, "staged ${files.size} file(s) total=${System.currentTimeMillis() - time.time}ms")
+        return Shot(store.fullSize(merged, rotation), normal, files, dropped, focusDropped, single && !stacked, stacked)
     }
 
     override fun onCleared() = controller.release()
 
     private companion object {
         const val TAG = "ToyCam"
+
+        /** Photos per press when avoiding blinks. */
+        const val TAKES = 3
     }
 }

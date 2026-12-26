@@ -23,12 +23,14 @@ import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Surface
 import com.vick.toycamera.fusion.YuvImageData
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
@@ -434,6 +436,26 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
     }
 
     /**
+     * Takes [takes] complete photos of one frame per EV step, all with the same focus and light.
+     * They start at least [TAKE_GAP_MS] apart. The next one waits until [onTake] is done with the frames.
+     */
+    suspend fun captureTakes(evs: List<Double>, takes: Int, onStart: (Int) -> Unit, onTake: suspend (List<CapturedFrame>) -> Unit) {
+        lockFocus()
+        try {
+            val metered = lastResult?.let(::meter)
+            var next = SystemClock.elapsedRealtime()
+            for (n in 0 until takes) {
+                delay(next - SystemClock.elapsedRealtime())
+                next = SystemClock.elapsedRealtime() + TAKE_GAP_MS
+                onStart(n)
+                onTake(runBurst(evs, metered))
+            }
+        } finally {
+            handler.post { unlockFocus() }
+        }
+    }
+
+    /**
      * Finds the distances at which there is something to see, then takes one frame per EV step at each.
      * The first group is the one focused where the camera was already focused. A flat scene gives one group.
      */
@@ -705,5 +727,8 @@ class CameraController(context: Context, private val onStatus: (CameraStatus) ->
 
     private companion object {
         const val TAG = "ToyCam"
+
+        /** Longer than a blink, so that one blink does not spoil two photos. */
+        const val TAKE_GAP_MS = 500L
     }
 }

@@ -29,4 +29,19 @@ class FrameSpoolTest {
         }
         assertEquals(0, folder.list()!!.size)
     }
+
+    @Test
+    fun keptFramesCanBeReadAgainUntilCleared() {
+        val folder = File(temp.root, "kept")
+        val spool = FrameSpool(folder)
+        val frame = YuvImageData(4, 2, ByteArray(8) { it.toByte() }, byteArrayOf(9, 10), byteArrayOf(11, 12))
+        val read = spool.park(frame, keep = true)
+        repeat(2) {
+            val back = read()
+            assertArrayEquals(frame.y, back.y)
+            assertArrayEquals(frame.v, back.v)
+        }
+        spool.clear()
+        assertEquals(false, folder.exists())
+    }
 }

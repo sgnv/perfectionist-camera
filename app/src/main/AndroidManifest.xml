@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- The face detection library asks for internet access only to send usage statistics. Everything stays on the phone. -->
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
     <uses-feature android:name="android.hardware.camera.any" android:required="true" />
 
     <application
@@ -9,6 +12,10 @@
         android:label="@string/app_name"
         android:largeHeap="true"
         android:theme="@style/Theme.ToyCamera">
+        <!-- Without this the library finds nowhere to send statistics, and drops them instead of trying. -->
+        <service
+            android:name="com.google.android.datatransport.runtime.backends.TransportBackendDiscovery"
+            tools:node="remove" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

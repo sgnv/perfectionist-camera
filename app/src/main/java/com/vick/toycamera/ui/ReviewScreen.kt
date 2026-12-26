@@ -54,13 +54,15 @@ import com.vick.toycamera.Work
 fun NewShotScreen(model: CameraViewModel, shot: Shot) {
     var asking by remember(shot) { mutableStateOf(false) }
     val idle = model.work == Work.Idle
-    BackHandler { if (idle) asking = true }
+    val chosen = model.choosing != null
+    BackHandler { if (idle) { if (chosen) model.chooseAnother() else asking = true } }
     val message = when {
         model.work == Work.Saving -> stringResource(R.string.saving)
         model.problem == Problem.Save -> stringResource(R.string.save_failed)
         else -> null
     }
     Review(shot, message) {
+        if (chosen) TextButton(model::chooseAnother, enabled = idle) { Text(stringResource(R.string.choose_another)) }
         Row(Modifier.fillMaxWidth().padding(24.dp, 8.dp, 24.dp, 20.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             OutlinedButton(model::discardPending, Modifier.weight(1f), enabled = idle) { Text(stringResource(R.string.discard)) }
             Button(model::savePending, Modifier.weight(1f), enabled = idle) { Text(stringResource(R.string.save)) }

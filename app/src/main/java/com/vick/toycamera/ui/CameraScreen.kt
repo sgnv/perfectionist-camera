@@ -260,7 +260,9 @@ private fun Status(model: CameraViewModel) {
         val problem = model.problem
         val text = when {
             work == Work.Scanning -> stringResource(R.string.finding_focus)
-            work == Work.Capturing -> stringResource(R.string.hold_still)
+            work is Work.Capturing ->
+                if (work.takes > 1) stringResource(R.string.hold_still_count, work.take, work.takes) else stringResource(R.string.hold_still)
+            work == Work.Checking -> stringResource(R.string.checking_eyes)
             work is Work.Merging -> stringResource(R.string.merging, work.percent)
             work == Work.Saving -> stringResource(R.string.saving)
             problem == Problem.Capture -> stringResource(R.string.capture_failed)
@@ -303,6 +305,12 @@ private fun Controls(model: CameraViewModel, enabled: Boolean) {
         Toggle(
             stringResource(R.string.all_in_focus), model.focusStack && canStack, enabled && canStack, model::chooseFocusStack,
             Modifier.alpha(if (canStack) 1f else 0.4f),
+        )
+        // Focusing at several distances takes too long to repeat, and the eyes may come from another moment than the one chosen.
+        val canRepeat = !(model.focusStack && canStack)
+        Toggle(
+            stringResource(R.string.avoid_blinks), model.avoidBlinks && canRepeat, enabled && canRepeat, model::chooseAvoidBlinks,
+            Modifier.alpha(if (canRepeat) 1f else 0.4f),
         )
         Toggle(stringResource(R.string.keep_originals), model.keepOriginals, enabled, model::chooseOriginals)
     }
