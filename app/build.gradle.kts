@@ -11,8 +11,18 @@ android {
         applicationId = "com.vick.toycamera"
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1.0"
+    }
+    buildTypes {
+        // Installs next to the normal app, so trying a beta does not replace it.
+        create("beta") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".beta"
+            versionNameSuffix = "-beta1"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+        }
     }
     buildFeatures { compose = true }
     compileOptions {
