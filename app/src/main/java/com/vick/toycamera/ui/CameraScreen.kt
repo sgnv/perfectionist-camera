@@ -11,6 +11,7 @@ import android.view.OrientationEventListener
 import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -54,8 +55,12 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -68,6 +73,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -77,6 +83,7 @@ import com.vick.toycamera.Problem
 import com.vick.toycamera.R
 import com.vick.toycamera.Work
 import com.vick.toycamera.camera.CameraStatus
+import com.vick.toycamera.fusion.PhotoRatio
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -231,7 +238,8 @@ private fun Preview(model: CameraViewModel) {
         modifier = Modifier.fillMaxSize()
             .pointerInput(Unit) {
                 detectTapGestures { p ->
-                    if (model.work == Work.Idle && model.status == CameraStatus.Ready) {
+                    val inPhoto = photoArea(model.ratio, size.toSize()).contains(p)
+                    if (inPhoto && model.work == Work.Idle && model.status == CameraStatus.Ready) {
                         focus = p
                         model.controller.focusAt(p.x / size.width, p.y / size.height)
                     }
@@ -241,12 +249,25 @@ private fun Preview(model: CameraViewModel) {
                 detectTransformGestures { _, _, z, _ -> if (z != 1f && model.work == Work.Idle) model.changeZoom(z) }
             },
     )
+    // Drawn on top instead of resizing the preview, which would stretch it for a moment.
+    Canvas(Modifier.fillMaxSize()) {
+        val area = photoArea(model.ratio, size)
+        clipRect(area.left, area.top, area.right, area.bottom, ClipOp.Difference) { drawRect(Color(0xB3000000)) }
+    }
     focus?.let { p ->
         Box(
             Modifier.offset { IntOffset(p.x.roundToInt() - 32.dp.roundToPx(), p.y.roundToInt() - 32.dp.roundToPx()) }
                 .size(64.dp).border(2.dp, MaterialTheme.colorScheme.primary, CircleShape),
         )
     }
+}
+
+/** The part of the 3:4 preview that ends up in the photo. */
+private fun photoArea(ratio: PhotoRatio, view: Size): Rect {
+    // The preview has this shape already, apart from rounding.
+    if (ratio == PhotoRatio.ThreeFour) return Rect(Offset.Zero, view)
+    val (w, h) = ratio.within(view.width.toInt(), view.height.toInt())
+    return Rect(Offset((view.width - w) / 2, (view.height - h) / 2), Size(w.toFloat(), h.toFloat()))
 }
 
 @Composable
@@ -292,7 +313,7 @@ private fun Status(model: CameraViewModel) {
     }
 }
 
-/** Shows or hides the settings. While they are hidden, it lists the ones that affect the photo or add files. */
+/** Shows or hides the settings. While they are hidden, it lists the ratio and the others that affect the photo or add files. */
 @Composable
 private fun MenuHeader(model: CameraViewModel) {
     val open = model.menuOpen
@@ -320,6 +341,7 @@ private fun activeSettings(model: CameraViewModel): String {
     // What the lens can do is unknown until the camera is ready. Assume the best, so the text does not flicker.
     val stack = model.focusStack && (model.status != CameraStatus.Ready || model.controller.canStackFocus)
     return listOfNotNull(
+        model.ratio.label,
         if (model.frames == 1) null else if (model.range == 0) stringResource(R.string.range_auto) else "±${model.range}",
         pluralStringResource(R.plurals.shots, model.frames, model.frames),
         if (stack) stringResource(R.string.all_in_focus) else null,
@@ -331,6 +353,9 @@ private fun activeSettings(model: CameraViewModel): String {
 @Composable
 private fun Controls(model: CameraViewModel, enabled: Boolean) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).alpha(if (enabled) 1f else 0.5f)) {
+        Setting(stringResource(R.string.ratio)) {
+            for (r in PhotoRatio.entries) Choice(r.label, model.ratio == r, enabled) { model.chooseRatio(r) }
+        }
         // A single shot has only the normal exposure.
         val several = model.frames > 1
         Setting(stringResource(R.string.range), Modifier.alpha(if (several) 1f else 0.4f)) {

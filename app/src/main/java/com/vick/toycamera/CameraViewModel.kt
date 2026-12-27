@@ -26,7 +26,9 @@ import com.vick.toycamera.data.PhotoStore
 import com.vick.toycamera.fusion.ExposureFusion
 import com.vick.toycamera.fusion.FocusStack
 import com.vick.toycamera.fusion.Gray
+import com.vick.toycamera.fusion.PhotoRatio
 import com.vick.toycamera.fusion.YuvImageData
+import com.vick.toycamera.fusion.crop
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -107,6 +109,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     var front by mutableStateOf(false)
         private set
 
+    var ratio by mutableStateOf(PhotoRatio.entries.find { it.name == prefs.getString("ratio", null) } ?: PhotoRatio.ThreeFour)
+        private set
     /** 0 means automatic. */
     var range by mutableStateOf(prefs.getInt("range", 0))
         private set
@@ -134,6 +138,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     private var texture: SurfaceTexture? = null
 
+    fun chooseRatio(value: PhotoRatio) { ratio = value; prefs.edit { putString("ratio", value.name) } }
     fun chooseRange(value: Int) { range = value; prefs.edit { putInt("range", value) } }
     fun chooseFrames(value: Int) { frames = value; prefs.edit { putInt("frames", value) } }
     fun chooseFocusStack(value: Boolean) { focusStack = value; prefs.edit { putBoolean("focusStack", value) } }
@@ -178,13 +183,14 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         work = if (stack) Work.Scanning else Work.Capturing()
         problem = null
         val rotation = controller.photoRotation(deviceDegrees)
+        val shape = ratio
         viewModelScope.launch {
             try {
                 val span = if (range == 0) controller.suggestedRange() else EvRange(range, range)
                 val time = Date()
                 val steps = ExposurePlanner.steps(span, frames)
                 if (several) {
-                    takeSeveral(steps, rotation)
+                    takeSeveral(steps, rotation, shape)
                     return@launch
                 }
                 val captured = try {
@@ -201,7 +207,11 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
                 work = Work.Merging(0)
-                pending = withContext(Dispatchers.Default) { process(captured, time, rotation) }
+                pending = withContext(Dispatchers.Default) {
+                    // One at a time, so that each full picture can be freed.
+                    for (group in captured) group.replaceAll { CapturedFrame(it.image.crop(shape), it.exposure, it.ev) }
+                    process(captured, time, rotation)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -218,7 +228,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Takes [TAKES] photos and lets the user choose. */
-    private suspend fun takeSeveral(steps: List<Double>, rotation: Int) {
+    private suspend fun takeSeveral(steps: List<Double>, rotation: Int, shape: PhotoRatio) {
         val shots = mutableListOf<Pair<Date, List<ParkedFrame>>>()
         var time = Date()
         try {
@@ -228,7 +238,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             }) { captured ->
                 shots += time to withContext(Dispatchers.IO) {
                     try {
-                        captured.map { ParkedFrame(takeSpool.park(it.image, keep = true), it.exposure, it.ev) }
+                        captured.map { ParkedFrame(takeSpool.park(it.image.crop(shape), keep = true), it.exposure, it.ev) }
                     } catch (e: IOException) {
                         throw ParkingFailed(e)
                     }
