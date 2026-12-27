@@ -52,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -59,6 +60,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -86,6 +88,7 @@ fun CameraScreen(model: CameraViewModel) {
     // Also covers granting it in system settings and coming back.
     LifecycleStartEffect(Unit) {
         granted = allowed()
+        model.checkCard()
         onStopOrDispose { }
     }
     Box(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
@@ -138,13 +141,15 @@ private fun Camera(model: CameraViewModel) {
         onDispose { listener.disable() }
     }
     val idle = model.work == Work.Idle
-    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+    // Space left over goes between the parts, so the shutter button stays in place when the settings are hidden.
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween, horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.weight(1f, fill = false).aspectRatio(3f / 4f).clip(RoundedCornerShape(12.dp))) {
             Preview(model)
             Status(model)
         }
         Spacer(Modifier.weight(0.01f))
-        Controls(model, idle)
+        MenuHeader(model)
+        if (model.menuOpen) Controls(model, idle)
         Spacer(Modifier.weight(0.01f))
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 16.dp),
@@ -287,6 +292,42 @@ private fun Status(model: CameraViewModel) {
     }
 }
 
+/** Shows or hides the settings. While they are hidden, it lists the ones that affect the photo or add files. */
+@Composable
+private fun MenuHeader(model: CameraViewModel) {
+    val open = model.menuOpen
+    // Not animated: that would resize the live preview on every frame.
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable(
+                onClickLabel = stringResource(if (open) R.string.settings_hide else R.string.settings_show), role = Role.Button,
+            ) { model.chooseMenuOpen(!open) }
+            .heightIn(min = 48.dp).padding(horizontal = 20.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(R.string.settings), color = Color.White, style = MaterialTheme.typography.titleSmall)
+        Text(
+            if (open) "" else activeSettings(model), Modifier.weight(1f), color = Color.White.copy(alpha = 0.7f),
+            textAlign = TextAlign.End, style = MaterialTheme.typography.bodyMedium,
+        )
+        // Points up to open, since the settings push the preview upwards.
+        Icon(painterResource(R.drawable.ic_expand), null, Modifier.size(24.dp).rotate(if (open) 180f else 0f), tint = Color.White)
+    }
+}
+
+@Composable
+private fun activeSettings(model: CameraViewModel): String {
+    // What the lens can do is unknown until the camera is ready. Assume the best, so the text does not flicker.
+    val stack = model.focusStack && (model.status != CameraStatus.Ready || model.controller.canStackFocus)
+    return listOfNotNull(
+        if (model.frames == 1) null else if (model.range == 0) stringResource(R.string.range_auto) else "±${model.range}",
+        pluralStringResource(R.plurals.shots, model.frames, model.frames),
+        if (stack) stringResource(R.string.all_in_focus) else null,
+        if (model.avoidBlinks && !stack) stringResource(R.string.avoid_blinks) else null,
+        if (model.keepOriginals) stringResource(R.string.keep_originals) else null,
+    ).joinToString(" · ")
+}
+
 @Composable
 private fun Controls(model: CameraViewModel, enabled: Boolean) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).alpha(if (enabled) 1f else 0.5f)) {
@@ -313,6 +354,10 @@ private fun Controls(model: CameraViewModel, enabled: Boolean) {
             Modifier.alpha(if (canRepeat) 1f else 0.4f),
         )
         Toggle(stringResource(R.string.keep_originals), model.keepOriginals, enabled, model::chooseOriginals)
+        // Stays while it is on, so that it can be turned off without a card.
+        if (model.hasCard || model.saveToCard) {
+            Toggle(stringResource(R.string.save_to_card), model.saveToCard, enabled, model::chooseSaveToCard)
+        }
     }
 }
 

@@ -10,6 +10,7 @@ import android.graphics.Rect
 import android.graphics.YuvImage
 import android.net.Uri
 import android.provider.MediaStore
+import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import com.vick.toycamera.camera.Exposure
 import com.vick.toycamera.fusion.YuvImageData
@@ -32,11 +33,34 @@ class PhotoStore(private val context: Context) {
         return File(staged, "$name.jpg").also { writeJpeg(image, it, rotation, time, exposure) }
     }
 
-    /** Moves staged files to the gallery. After a failure it can be called again without making duplicates. */
-    fun publishStaged(files: MutableList<File>) {
+    /** The gallery's name for the inserted SD card, or null without one. */
+    fun sdCard(): String? =
+        MediaStore.getExternalVolumeNames(context).firstOrNull { it != MediaStore.VOLUME_EXTERNAL_PRIMARY }
+
+    /**
+     * Moves staged files to the gallery. After a failure it can be called again without making duplicates.
+     * Files that cannot go to the SD card go to the phone instead. Returns whether that happened.
+     */
+    fun publishStaged(files: MutableList<File>, toCard: Boolean): Boolean {
+        var fellBack = false
         while (files.isNotEmpty()) {
-            publish(files[0], files[0].nameWithoutExtension)
+            if (!(toCard && publishToCard(files[0]))) {
+                publish(files[0], MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                if (toCard) fellBack = true
+            }
             files.removeAt(0).delete()
+        }
+        return fellBack
+    }
+
+    private fun publishToCard(file: File): Boolean {
+        try {
+            publish(file, sdCard() ?: return false)
+            return true
+        } catch (e: Exception) {
+            // Taken out, full or read-only.
+            Log.w("ToyCam", "saving to the SD card failed", e)
+            return false
         }
     }
 
@@ -97,15 +121,15 @@ class PhotoStore(private val context: Context) {
         }
     }
 
-    private fun publish(file: File, name: String): Uri {
+    private fun publish(file: File, volume: String): Uri {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "$name.jpg")
+            put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PerfectionistCamera")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
-        val uri = resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
+        val uri = resolver.insert(MediaStore.Images.Media.getContentUri(volume), values)
             ?: throw IOException("Gallery refused the photo")
         try {
             (resolver.openOutputStream(uri) ?: throw IOException("Gallery file could not be opened")).use { out ->
@@ -114,7 +138,8 @@ class PhotoStore(private val context: Context) {
             resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
             return uri
         } catch (e: Exception) {
-            resolver.delete(uri, null, null)
+            // Also fails if the SD card is gone. The first error is the one that matters.
+            runCatching { resolver.delete(uri, null, null) }
             throw e
         }
     }

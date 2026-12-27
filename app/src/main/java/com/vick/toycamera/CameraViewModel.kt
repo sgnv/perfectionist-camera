@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.util.Log
+import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -119,6 +120,14 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var keepOriginals by mutableStateOf(prefs.getBoolean("originals", false))
         private set
+    /** Whether to save to the SD card. Without a usable card, photos go to the phone. */
+    var saveToCard by mutableStateOf(prefs.getBoolean("saveToCard", false))
+        private set
+    var hasCard by mutableStateOf(store.sdCard() != null)
+        private set
+    /** Whether the settings are shown, or collapsed to one line. */
+    var menuOpen by mutableStateOf(prefs.getBoolean("menuOpen", true))
+        private set
 
     /** Phone rotation in degrees, kept up to date by the screen. */
     var deviceDegrees by mutableStateOf(0)
@@ -130,6 +139,11 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun chooseFocusStack(value: Boolean) { focusStack = value; prefs.edit { putBoolean("focusStack", value) } }
     fun chooseAvoidBlinks(value: Boolean) { avoidBlinks = value; prefs.edit { putBoolean("avoidBlinks", value) } }
     fun chooseOriginals(value: Boolean) { keepOriginals = value; prefs.edit { putBoolean("originals", value) } }
+    fun chooseSaveToCard(value: Boolean) { saveToCard = value; prefs.edit { putBoolean("saveToCard", value) } }
+    fun chooseMenuOpen(value: Boolean) { menuOpen = value; prefs.edit { putBoolean("menuOpen", value) } }
+
+    /** Notices an SD card that was put in or taken out. */
+    fun checkCard() { hasCard = store.sdCard() != null }
 
     fun start(surface: SurfaceTexture) {
         texture = surface
@@ -278,7 +292,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun publish(shot: Shot) {
         try {
-            withContext(Dispatchers.IO) { store.publishStaged(shot.files) }
+            val toCard = saveToCard
+            val fellBack = withContext(Dispatchers.IO) { store.publishStaged(shot.files, toCard) }
+            if (fellBack) Toast.makeText(getApplication(), R.string.card_unavailable, Toast.LENGTH_LONG).show()
+            checkCard()
             lastShot = shot
             pending = null
             forgetTakes()
