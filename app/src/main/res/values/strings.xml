@@ -24,6 +24,14 @@
     <string name="range_auto">Auto</string>
     <string name="frames">Shots</string>
     <string name="all_in_focus">All in focus</string>
+    <string name="focus_hint">Tap each thing that should be sharp</string>
+    <string name="focusing">Focusing</string>
+    <string name="focus_failed">Could not focus there. Tap a spot with more detail.</string>
+    <plurals name="focus_full">
+        <item quantity="one">Only %1$d point</item>
+        <item quantity="other">Up to %1$d points</item>
+    </plurals>
+    <string name="focus_clear">Clear</string>
     <string name="avoid_blinks">Avoid blinks</string>
     <string name="keep_originals">Keep originals</string>
     <string name="save_to_card">Save to SD card</string>

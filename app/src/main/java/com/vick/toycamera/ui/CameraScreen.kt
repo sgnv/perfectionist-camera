@@ -20,6 +20,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -53,6 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -79,6 +81,8 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleStartEffect
 import com.vick.toycamera.CameraViewModel
+import com.vick.toycamera.FocusNote
+import com.vick.toycamera.FocusPoint
 import com.vick.toycamera.Problem
 import com.vick.toycamera.R
 import com.vick.toycamera.Work
@@ -173,7 +177,7 @@ private fun Camera(model: CameraViewModel) {
                     )
                 }
             }
-            val ready = idle && model.status == CameraStatus.Ready
+            val ready = idle && model.status == CameraStatus.Ready && model.focusing == null
             val label = stringResource(R.string.shutter)
             Box(
                 Modifier.size(80.dp).alpha(if (ready) 1f else 0.4f).border(4.dp, Color.White, CircleShape).padding(9.dp)
@@ -239,14 +243,19 @@ private fun Preview(model: CameraViewModel) {
             .pointerInput(Unit) {
                 detectTapGestures { p ->
                     val inPhoto = photoArea(model.ratio, size.toSize()).contains(p)
-                    if (inPhoto && model.work == Work.Idle && model.status == CameraStatus.Ready) {
+                    if (!inPhoto || model.work != Work.Idle || model.status != CameraStatus.Ready) return@detectTapGestures
+                    if (model.picksFocus) {
+                        val touched = model.points.minByOrNull { (it.on(size.toSize(), model.zoom) - p).getDistance() }
+                            ?.takeIf { (it.on(size.toSize(), model.zoom) - p).getDistance() <= 24.dp.toPx() }
+                        if (touched != null) model.removePoint(touched) else model.addPoint(p.x / size.width, p.y / size.height)
+                    } else {
                         focus = p
                         model.controller.focusAt(p.x / size.width, p.y / size.height)
                     }
                 }
             }
             .pointerInput(Unit) {
-                detectTransformGestures { _, _, z, _ -> if (z != 1f && model.work == Work.Idle) model.changeZoom(z) }
+                detectTransformGestures { _, _, z, _ -> if (z != 1f && model.work == Work.Idle && model.focusing == null) model.changeZoom(z) }
             },
     )
     // Drawn on top instead of resizing the preview, which would stretch it for a moment.
@@ -259,6 +268,76 @@ private fun Preview(model: CameraViewModel) {
             Modifier.offset { IntOffset(p.x.roundToInt() - 32.dp.roundToPx(), p.y.roundToInt() - 32.dp.roundToPx()) }
                 .size(64.dp).border(2.dp, MaterialTheme.colorScheme.primary, CircleShape),
         )
+    }
+    if (model.picksFocus) FocusPoints(model)
+}
+
+/** Where the point is on a preview of size [view]. */
+private fun FocusPoint.on(view: Size, zoom: Float) = Offset((0.5f + x * zoom) * view.width, (0.5f + y * zoom) * view.height)
+
+/** The numbered points the user wants sharp, and what to do next. */
+@Composable
+private fun FocusPoints(model: CameraViewModel) {
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+        val view = Size(constraints.maxWidth.toFloat(), constraints.maxHeight.toFloat())
+        for ((n, p) in model.points.withIndex()) FocusMark(p.on(view, model.zoom), "${n + 1}")
+        model.focusing?.let { FocusMark(it.on(view, model.zoom), null) }
+    }
+    val note = model.focusNote
+    LaunchedEffect(note) {
+        if (note != null) {
+            delay(3500)
+            model.clearFocusNote()
+        }
+    }
+    if (model.work != Work.Idle || model.status != CameraStatus.Ready) return
+    val text = when {
+        note == FocusNote.NotSharp -> stringResource(R.string.focus_failed)
+        note is FocusNote.Full -> pluralStringResource(R.plurals.focus_full, note.most, note.most)
+        model.focusing != null -> stringResource(R.string.focusing)
+        model.points.isEmpty() -> stringResource(R.string.focus_hint)
+        else -> null
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.weight(1f)) {
+            if (text != null) {
+                Text(
+                    text, Modifier.background(Color(0x99000000), RoundedCornerShape(16.dp)).padding(12.dp, 6.dp),
+                    color = Color.White, style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+        if (model.points.isNotEmpty()) {
+            Box(
+                Modifier.heightIn(min = 48.dp).clip(CircleShape).clickable(role = Role.Button) { model.clearPoints() }
+                    .padding(vertical = 6.dp).background(Color(0x99000000), CircleShape).padding(horizontal = 16.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(stringResource(R.string.focus_clear), color = Color.White, style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+}
+
+/** A ring with its [number] below, so that the subject itself stays visible. Without a number it is still focusing. */
+@Composable
+private fun FocusMark(at: Offset, number: String?) {
+    val colour = MaterialTheme.colorScheme.primary
+    Box(
+        Modifier.offset { IntOffset(at.x.roundToInt() - 24.dp.roundToPx(), at.y.roundToInt() - 24.dp.roundToPx()) }
+            .size(48.dp).alpha(if (number == null) 0.6f else 1f).border(2.dp, colour, CircleShape),
+    )
+    if (number != null) {
+        Box(
+            Modifier.offset { IntOffset(at.x.roundToInt() - 10.dp.roundToPx(), at.y.roundToInt() + 14.dp.roundToPx()) }
+                .size(20.dp).background(colour, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(number, color = MaterialTheme.colorScheme.onPrimary, style = MaterialTheme.typography.labelMedium)
+        }
     }
 }
 

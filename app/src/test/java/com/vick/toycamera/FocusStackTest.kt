@@ -75,25 +75,29 @@ class FocusStackTest {
     }
 
     /** Photographs [scene] with either the near or the far part in focus. Blur happens in linear light, as in a lens. */
-    private fun shoot(nearFocus: Boolean, ev: Double = 0.0, t: Transform = Transform.Identity, seed: Long = 1,
+    private fun shoot(nearFocus: Boolean, ev: Double = 0.0, t: Transform = Transform.Identity, seed: Long = 1, blur: Int = 4, behind: ((Double, Double) -> Double)? = null,
                       scene: (Double, Double) -> Double = scene()): YuvImageData {
         val d = t.a * t.a + t.b * t.b
         val light = DoubleArray(w * h)
         val near = DoubleArray(w * h)
+        val back = DoubleArray(w * h)
         for (py in 0 until h) for (px in 0 until w) {
             val u = px - (w - 1) / 2.0 - t.tx
             val v = py - (h - 1) / 2.0 - t.ty
             val x = (t.a * u + t.b * v) / d + (w - 1) / 2.0
             val y = (-t.b * u + t.a * v) / d + (h - 1) / 2.0
             light[py * w + px] = scene(x, y)
+            if (behind != null) back[py * w + px] = behind(x, y)
             near[py * w + px] = if (isNear(x, y)) 1.0 else 0.0
         }
-        val soft = blur(light, 4)
-        val mask = if (nearFocus) near else blur(near, 4)
+        // With [behind], light passes the outline as it does in a lens: a sharp subject does not glow into its surroundings.
+        val soft = blur(if (behind != null && nearFocus) back else light, blur)
+        val spill = if (behind != null && !nearFocus) blur(DoubleArray(w * h) { near[it] * light[it] }, blur) else null
+        val mask = if (nearFocus) near else blur(near, blur)
         val r = Random(seed)
         val out = ByteArray(w * h) {
             val a = mask[it]
-            val v = if (nearFocus) a * light[it] + (1 - a) * soft[it] else a * soft[it] + (1 - a) * light[it]
+            val v = if (spill != null) spill[it] + (1 - a) * back[it] else if (nearFocus) a * light[it] + (1 - a) * soft[it] else a * soft[it] + (1 - a) * light[it]
             (255 * (v * 2.0.pow(ev)).coerceIn(0.0, 1.0).pow(1 / 2.2) + r.nextGaussian() * 1.2).toInt().coerceIn(0, 255).toByte()
         }
         val c = ByteArray(w * h / 4) { 128.toByte() }
@@ -140,15 +144,85 @@ class FocusStackTest {
         }
     }
 
+    /** Average difference from [ideal] in a ring around the outline of the disc, from [from] to [to] pixels outside it. */
+    private fun ringError(img: YuvImageData, ideal: YuvImageData, from: Int, to: Int): Double {
+        var s = 0.0
+        var n = 0
+        for (y in 0 until h) for (x in 0 until w) {
+            val d = hypot(x - 600.0, y - 500.0) - 260
+            if (d < from || d >= to) continue
+            s += abs(value(img, y * w + x) - value(ideal, y * w + x))
+            n++
+        }
+        return s / n
+    }
+
+    /** Everything sharp at once, which no single photo can be. */
+    private fun ideal(scene: (Double, Double) -> Double) = YuvImageData(w, h,
+        ByteArray(w * h) { (255 * scene((it % w).toDouble(), (it / w).toDouble()).coerceIn(0.0, 1.0).pow(1 / 2.2)).toInt().toByte() },
+        ByteArray(w * h / 4), ByteArray(w * h / 4))
+
+    @Test
+    fun outlinesStayClean() {
+        for (blur in listOf(4, 12)) for ((nearLight, farLight) in listOf(0.25 to 0.35, 0.05 to 0.6, 0.6 to 0.05)) {
+            val s = scene(nearLight, farLight)
+            val behind = { x: Double, y: Double -> farLight * texture(x, y) }
+            val want = ideal(s)
+            val near = shoot(true, seed = 1, blur = blur, behind = behind, scene = s)
+            val far = shoot(false, seed = 2, blur = blur, behind = behind, scene = s)
+            // The nearest first, as the app does it.
+            val got = FocusStack.merge(mutableListOf(near, far)).image
+            for ((a, b) in listOf(-24 to -8, -8 to 0, 0 to 8, 8 to 24, 24 to 60)) {
+                val merged = ringError(got, want, a, b)
+                val best = minOf(ringError(near, want, a, b), ringError(far, want, a, b))
+                println("outline blur=$blur light=$nearLight/$farLight $a..$b: %.1f, best photo %.1f".format(merged, best))
+                assertTrue("$a..$b is off by $merged, a single photo only by $best", merged < best + 5)
+            }
+        }
+    }
+
+    @Test
+    fun fivePicturesWorkTogether() {
+        val images = MutableList(5) { shoot(it % 2 == 0, t = if (it == 0) Transform.Identity else handheld, seed = it + 1L) }
+        val sharpFar = shoot(false, seed = 9)
+        val sharpNear = images[0]
+        val r = FocusStack.merge(images)
+        assertEquals(0, r.droppedImages)
+        assertTrue(detail(r.image, 450, 350, 750, 650) > 0.85 * detail(sharpNear, 450, 350, 750, 650))
+        assertTrue(detail(r.image, 60, 60, 1100, 200) > 0.85 * detail(sharpFar, 60, 60, 1100, 200))
+    }
+
+    /** Pixels between where [got] and [truth] put the corner they disagree about most. */
+    private fun cornerError(got: Transform, truth: Transform) =
+        listOf(-600.0 to -450.0, 600.0 to -450.0, -600.0 to 450.0, 600.0 to 450.0).maxOf { (x, y) ->
+            hypot((got.a - truth.a) * x - (got.b - truth.b) * y + got.tx - truth.tx,
+                (got.b - truth.b) * x + (got.a - truth.a) * y + got.ty - truth.ty)
+        }
+
+    @Test
+    fun blurredOutlinesDoNotUpsetAlignment() {
+        for (blur in listOf(4, 12)) for ((nearLight, farLight) in listOf(0.25 to 0.35, 0.05 to 0.6, 0.6 to 0.05)) for (truth in listOf(Transform.Identity, handheld)) {
+            val s = scene(nearLight, farLight)
+            val behind = { x: Double, y: Double -> farLight * texture(x, y) }
+            for (nearFirst in listOf(true, false)) {
+                val p = Aligner.Pyramid(Gray(w, h, shoot(nearFirst, seed = 1, blur = blur, behind = behind, scene = s).y))
+                val q = Aligner.Pyramid(Gray(w, h, shoot(!nearFirst, t = truth, seed = 2, blur = blur, behind = behind, scene = s).y))
+                val got = Aligner.alignFocus(p, q)
+                assertNotNull(got)
+                val error = cornerError(got!!, truth)
+                println("alignment blur=$blur light=$nearLight/$farLight moved=${truth != Transform.Identity} nearFirst=$nearFirst: %.2f".format(error))
+                // A blurred bright subject on black hides where its outline is; that one only has to stay usable.
+                if (nearLight / farLight < 2 || blur == 4) assertTrue("off by $error", error < 2)
+            }
+        }
+    }
+
     @Test
     fun findsSizeDifference() {
-        val got = Aligner.align(Aligner.Pyramid(Gray(w, h, shoot(true).y)),
-            Aligner.Pyramid(Gray(w, h, shoot(false, t = handheld, seed = 2).y)), zoom = true)
+        val got = Aligner.alignFocus(Aligner.Pyramid(Gray(w, h, shoot(true).y)),
+            Aligner.Pyramid(Gray(w, h, shoot(false, t = handheld, seed = 2).y)))
         assertNotNull(got)
-        val worst = listOf(-600.0 to -450.0, 600.0 to -450.0, -600.0 to 450.0, 600.0 to 450.0).maxOf { (x, y) ->
-            hypot((got!!.a - handheld.a) * x - (got.b - handheld.b) * y + got.tx - handheld.tx,
-                (got.b - handheld.b) * x + (got.a - handheld.a) * y + got.ty - handheld.ty)
-        }
+        val worst = cornerError(got!!, handheld)
         println("size difference: corner error $worst")
         assertTrue("corner error $worst", worst < 1.0)
     }
@@ -179,7 +253,7 @@ class FocusStackTest {
         // Dark near subject in front of a background that clips.
         val scene = scene(nearLight = 0.03, farLight = 1.6)
         fun group(near: Boolean, t: Transform, seed: Long) = ExposureFusion.merge(
-            listOf(0.0, -2.0, 2.0).mapIndexedTo(ArrayList()) { n, ev -> shoot(near, ev, t, seed + n, scene) }, anchor = false)
+            listOf(0.0, -2.0, 2.0).mapIndexedTo(ArrayList()) { n, ev -> shoot(near, ev, t, seed + n, scene = scene) }, anchor = false)
         val normal = shoot(true, seed = 10, scene = scene)
         val near = group(true, Transform.Identity, 10)
         val far = group(false, handheld, 20)

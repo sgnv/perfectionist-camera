@@ -21,6 +21,16 @@ object FocusPlanner {
         return (ACCEPTABLE_BLUR / blurPerDiopter).toFloat().coerceIn(0.2f, 1.5f)
     }
 
+    /**
+     * The distances to photograph when the user chose them, ordered for short lens travel after the first one.
+     * Only choices so close together that nobody could tell the photos apart share one.
+     */
+    fun fromPoints(distances: List<Float>, tolerance: Float): List<Float> {
+        val stops = mutableListOf<Float>()
+        for (d in distances) if (stops.none { abs(it - d) <= tolerance / 4 }) stops += d
+        return route(stops[0], stops)
+    }
+
     /** Evenly spaced lens positions for a scan, from far to near. */
     fun scanSteps(nearest: Float): List<Float> {
         val end = nearest.coerceAtMost(10f)
@@ -63,7 +73,12 @@ object FocusPlanner {
             best = choose(peaks, candidates, if (keep) listOf(current) else emptyList(), size, tolerance).second
         }
         val stops = best.sorted()
-        val first = if (keep) current else stops.minBy { abs(it - current) }
+        return route(if (keep) current else stops.minBy { abs(it - current) }, stops)
+    }
+
+    /** [stops] starting with [first], then the side that is closer to it, then the other. */
+    private fun route(first: Float, unsorted: List<Float>): List<Float> {
+        val stops = unsorted.sorted()
         val nearer = stops.filter { it > first }
         val farther = stops.filter { it < first }.reversed()
         fun reach(l: List<Float>) = l.lastOrNull()?.let { abs(it - first) } ?: 0f

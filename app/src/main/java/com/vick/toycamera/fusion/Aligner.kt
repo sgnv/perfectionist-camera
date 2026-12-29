@@ -4,6 +4,7 @@ import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -38,31 +39,55 @@ object Aligner {
 
     /**
      * Returns null when the frames cannot be matched reliably.
-     * [zoom] also looks for a difference in size, which appears when the lens focuses elsewhere.
      */
-    fun align(reference: Pyramid, source: Pyramid, zoom: Boolean = false): Transform? {
+    fun align(reference: Pyramid, source: Pyramid): Transform? {
         val top = reference.levels.lastIndex
         val sketch = minOf(2, top)
         // First on small copies. Then again with brightness matched only where the two frames overlap,
         // because scenery entering at the edges would otherwise throw the matching off.
         val (r0, s0) = matchTones(reference.levels[sketch], source.levels[sketch], reference, source, Transform.Identity)
         var t = coarseShift(r0.levels.last(), s0.levels.last())
-        t = refineDown(r0, s0, t, r0.levels.lastIndex, 0, zoom) ?: return null
+        t = refineDown(r0, s0, t, r0.levels.lastIndex, 0, zoom = false) ?: return null
 
         val scale = (1 shl sketch).toDouble()
         val fullShift = t.copy(tx = t.tx * scale, ty = t.ty * scale)
         val (ref, src) = matchTones(reference.levels[0], source.levels[0], reference, source, fullShift)
+        t = refineToFull(ref, src, t, sketch, zoom = false) ?: return null
+        return t.takeIf { plausible(ref, src, it) }
+    }
+
+    /**
+     * Like [align] for frames of equal brightness that are focused at different distances. Also looks for a
+     * difference in size, which appears when the lens focuses elsewhere.
+     *
+     * Works in linear light: there, blur spreads evenly to both sides of an outline. In the photo's own tones, or after
+     * matching the tones of a blurred frame to a sharp one, bright things seem to grow, which looks like a change of size.
+     */
+    fun alignFocus(reference: Pyramid, source: Pyramid): Transform? {
+        val ref = Pyramid(remap(reference.levels[0], LINEAR))
+        val src = Pyramid(remap(source.levels[0], LINEAR))
+        val t = refineToFull(ref, src, coarseShift(ref.levels.last(), src.levels.last()), ref.levels.lastIndex, zoom = true)
+        return t?.takeIf { plausible(reference, source, it) }
+    }
+
+    private val LINEAR = IntArray(256) { (255 * (it / 255.0).pow(2.2)).roundToInt() }
+
+    /** Refines [start], given in pixels of level [from], and returns it in pixels of the full size. */
+    private fun refineToFull(ref: Pyramid, src: Pyramid, start: Transform, from: Int, zoom: Boolean): Transform? {
         // Half size is precise enough on large photos, because positions are found to a fraction of a pixel.
         val finest = if (ref.levels[1].width >= 1000) 1 else 0
-        t = refineDown(ref, src, t, sketch, finest, zoom) ?: return null
-        if (finest == 1) t = t.copy(tx = t.tx * 2, ty = t.ty * 2)
+        val t = refineDown(ref, src, start, from, finest, zoom) ?: return null
+        return if (finest == 1) t.copy(tx = t.tx * 2, ty = t.ty * 2) else t
+    }
 
+    /** Whether [t] is a movement a hand can make, and the frames really look alike after it. */
+    private fun plausible(ref: Pyramid, src: Pyramid, t: Transform): Boolean {
         val full = ref.levels[0]
-        if (abs(t.b) > MAX_ROTATION || hypot(t.tx, t.ty) > max(full.width, full.height) * 0.12) return null
-        val check = (top downTo 0).first { ref.levels[it].width >= 400 || it == 0 }
+        if (abs(t.b) > MAX_ROTATION || hypot(t.tx, t.ty) > max(full.width, full.height) * 0.12) return false
+        val check = (ref.levels.lastIndex downTo 0).first { ref.levels[it].width >= 400 || it == 0 }
         val k = 1.0 / (1 shl check)
         val s = similarity(ref.levels[check], src.levels[check], t.copy(tx = t.tx * k, ty = t.ty * k), ignoreMovement = true)
-        return if (s >= MIN_SIMILARITY) t else null
+        return s >= MIN_SIMILARITY
     }
 
     /** Refines [start], given in pixels of level [from], and returns it in pixels of level [to]. */

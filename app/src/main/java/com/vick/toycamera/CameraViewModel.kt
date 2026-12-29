@@ -19,6 +19,7 @@ import com.vick.toycamera.camera.CapturedFrame
 import com.vick.toycamera.camera.EvRange
 import com.vick.toycamera.camera.Exposure
 import com.vick.toycamera.camera.ExposurePlanner
+import com.vick.toycamera.camera.FocusPick
 import com.vick.toycamera.camera.TakePicker
 import com.vick.toycamera.data.EyeCheck
 import com.vick.toycamera.data.FrameSpool
@@ -31,6 +32,7 @@ import com.vick.toycamera.fusion.YuvImageData
 import com.vick.toycamera.fusion.crop
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -49,6 +51,18 @@ sealed interface Work {
 }
 
 enum class Problem { Capture, Save }
+
+/**
+ * Something the user wants sharp. [x] and [y] count from the middle of the preview, in preview widths and heights
+ * without zoom. [distance] is where the lens has to be, in diopters.
+ */
+class FocusPoint(val x: Float, val y: Float, val distance: Float)
+
+/** Why a touch did not add a focus point, or why one went away. */
+sealed interface FocusNote {
+    data object NotSharp : FocusNote
+    data class Full(val most: Int) : FocusNote
+}
 
 /**
  * [files] are the JPEGs still waiting to go to the gallery; empty once saved.
@@ -119,6 +133,17 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     /** Whether to combine several focus distances. Has no effect when the lens cannot be moved. */
     var focusStack by mutableStateOf(prefs.getBoolean("focusStack", false))
         private set
+    /** What the user touched to have it sharp. While empty, the focus distances are found automatically. */
+    var points by mutableStateOf(emptyList<FocusPoint>())
+        private set
+    /** The point the camera is focusing on right now; its distance is not known yet. */
+    var focusing by mutableStateOf<FocusPoint?>(null)
+        private set
+    var focusNote by mutableStateOf<FocusNote?>(null)
+        private set
+    private var focusJob: Job? = null
+    /** Whether touching the preview adds a point instead of only focusing there. */
+    val picksFocus: Boolean get() = focusStack && controller.canPickFocus
     /** Whether to take several photos to choose from. Has no effect while combining focus distances. */
     var avoidBlinks by mutableStateOf(prefs.getBoolean("avoidBlinks", false))
         private set
@@ -140,8 +165,20 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun chooseRatio(value: PhotoRatio) { ratio = value; prefs.edit { putString("ratio", value.name) } }
     fun chooseRange(value: Int) { range = value; prefs.edit { putInt("range", value) } }
-    fun chooseFrames(value: Int) { frames = value; prefs.edit { putInt("frames", value) } }
-    fun chooseFocusStack(value: Boolean) { focusStack = value; prefs.edit { putBoolean("focusStack", value) } }
+    fun chooseFrames(value: Int) {
+        frames = value
+        prefs.edit { putInt("frames", value) }
+        val most = mostDistances(value, MOST_PICKED)
+        if (points.size > most) {
+            points = points.take(most)
+            focusNote = FocusNote.Full(most)
+        }
+    }
+    fun chooseFocusStack(value: Boolean) {
+        focusStack = value
+        prefs.edit { putBoolean("focusStack", value) }
+        clearPoints()
+    }
     fun chooseAvoidBlinks(value: Boolean) { avoidBlinks = value; prefs.edit { putBoolean("avoidBlinks", value) } }
     fun chooseOriginals(value: Boolean) { keepOriginals = value; prefs.edit { putBoolean("originals", value) } }
     fun chooseSaveToCard(value: Boolean) { saveToCard = value; prefs.edit { putBoolean("saveToCard", value) } }
@@ -153,11 +190,13 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun start(surface: SurfaceTexture) {
         texture = surface
         zoom = 1f
+        forgetPoints()
         controller.open(surface, front)
     }
 
     fun stop() {
         texture = null
+        forgetPoints()
         controller.close()
     }
 
@@ -176,11 +215,57 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         controller.setZoom(zoom)
     }
 
+    /** Focuses at a point of the preview, both coordinates 0..1, and remembers the distance for the next photo. */
+    fun addPoint(x: Float, y: Float) {
+        if (work != Work.Idle || status != CameraStatus.Ready || focusing != null) return
+        val most = mostDistances(frames, MOST_PICKED)
+        if (points.size >= most) {
+            focusNote = FocusNote.Full(most)
+            return
+        }
+        focusNote = null
+        val at = FocusPoint((x - 0.5f) / zoom, (y - 0.5f) / zoom, 0f)
+        focusing = at
+        focusJob = viewModelScope.launch {
+            val distance = controller.focusPoint(x, y)
+            focusing = null
+            if (distance != null) {
+                points = points + FocusPoint(at.x, at.y, distance)
+            } else {
+                focusNote = FocusNote.NotSharp
+                if (points.isEmpty()) controller.clearFocus()
+            }
+        }
+    }
+
+    fun removePoint(point: FocusPoint) {
+        if (work != Work.Idle || focusing != null) return
+        points = points - point
+        focusNote = null
+        if (points.isEmpty()) controller.clearFocus()
+    }
+
+    fun clearPoints() {
+        forgetPoints()
+        controller.clearFocus()
+    }
+
+    fun clearFocusNote() { focusNote = null }
+
+    private fun forgetPoints() {
+        focusJob?.cancel()
+        focusing = null
+        points = emptyList()
+        focusNote = null
+    }
+
     fun shoot() {
-        if (work != Work.Idle || status != CameraStatus.Ready) return
+        if (work != Work.Idle || status != CameraStatus.Ready || focusing != null) return
         val stack = focusStack && controller.canStackFocus
         val several = avoidBlinks && !stack
-        work = if (stack) Work.Scanning else Work.Capturing()
+        val picked = if (stack) points.map { FocusPick(0.5f + it.x * zoom, 0.5f + it.y * zoom, it.distance) } else emptyList()
+        work = if (stack && picked.isEmpty()) Work.Scanning else Work.Capturing()
+        focusNote = null
         problem = null
         val rotation = controller.photoRotation(deviceDegrees)
         val shape = ratio
@@ -195,7 +280,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val captured = try {
                     if (stack) {
-                        controller.captureAllInFocus(steps, mostDistances(steps.size)) { work = Work.Capturing() }
+                        controller.captureAllInFocus(steps, picked, mostDistances(steps.size, MOST_FOUND)) { work = Work.Capturing() }
                     } else {
                         listOf(controller.capture(steps))
                     }.mapTo(ArrayList()) { it.toMutableList() }
@@ -206,10 +291,12 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                     problem = Problem.Capture
                     return@launch
                 }
+                // By the next photo the phone or the subject will have moved, and the distances would be wrong.
+                if (picked.isNotEmpty()) clearPoints()
                 work = Work.Merging(0)
                 pending = withContext(Dispatchers.Default) {
                     // One at a time, so that each full picture can be freed.
-                    for (group in captured) group.replaceAll { CapturedFrame(it.image.crop(shape), it.exposure, it.ev) }
+                    for (group in captured) group.replaceAll { CapturedFrame(it.image.crop(shape), it.exposure, it.ev, it.lens) }
                     process(captured, time, rotation)
                 }
             } catch (e: CancellationException) {
@@ -347,10 +434,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         forgetTakes()
     }
 
-    /** As many focus distances as fit in memory while shooting, at most three. */
-    private fun mostDistances(shots: Int): Int {
+    /** As many focus distances as fit in memory while shooting, up to [limit]. */
+    private fun mostDistances(shots: Int, limit: Int): Int {
         val group = shots * controller.photoPixels * 3L / 2
-        return if (group == 0L) 1 else (Runtime.getRuntime().maxMemory() * 7 / 10 / group).toInt().coerceIn(1, 3)
+        return if (group == 0L) 1 else (Runtime.getRuntime().maxMemory() * 7 / 10 / group).toInt().coerceIn(1, limit)
     }
 
     /** Whether merging one group would run out of memory with all the others still loaded. */
@@ -367,6 +454,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val normal = store.preview(captured[0][0].image, rotation)
         val files = mutableListOf<File>()
         val groups = captured.size
+        val nearest = captured.indices.maxBy { captured[it][0].lens }
         val shots = captured[0].size
         if (keepOriginals) {
             for ((n, group) in captured.withIndex()) for (f in group) {
@@ -388,7 +476,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val before = if (groups > 1) waiting[0][0]().let { Gray(it.width, it.height, it.y).histogram() } else null
         var dropped = 0
         var single = false
-        val sharp = mutableListOf<YuvImageData>()
+        val sharp = mutableListOf<() -> YuvImageData>()
         for (n in 0 until groups) {
             val images = waiting.removeFirst().mapTo(ArrayList()) { it() }
             val r = ExposureFusion.merge(images, anchor = groups == 1) {
@@ -396,19 +484,26 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             }
             dropped += r.droppedFrames
             if (n == 0) single = shots > 1 && r.usedFrames == 1
-            sharp += r.image
+            val image = r.image
+            // The last one is needed again right away.
+            sharp += if (park && n < groups - 1) spool.park(image) else ({ image })
         }
-        var image = sharp[0]
+        val images = ArrayList<YuvImageData>()
+        while (sharp.isNotEmpty()) images += sharp.removeAt(0)()
+        // The others are lined up to the nearest one. Where a near thing is blurred it glows over what is behind it,
+        // and with such a picture underneath, that glow would stay around the sharp outline.
+        images.add(0, images.removeAt(nearest))
+        var image = images[0]
         var focusDropped = 0
         if (before != null) {
-            val r = FocusStack.merge(sharp) { work = Work.Merging(70 + it * 3 / 10) }
+            val r = FocusStack.merge(images) { work = Work.Merging(70 + it * 3 / 10) }
             image = r.image
             focusDropped = r.droppedImages
             ExposureFusion.anchorTones(image, before)
         }
         val stacked = groups - focusDropped > 1
         Log.i(TAG, "merged groups=$groups shots=$shots parked=$park dropped=$dropped focusDropped=$focusDropped" +
-            " in ${(System.nanoTime() - started) / 1_000_000}ms" +
+            " nearest=$nearest in ${(System.nanoTime() - started) / 1_000_000}ms" +
             " heap=${(Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) shr 20}MB")
         val merged = store.stage(image, name, rotation, time, exposure)
         // First, so it is the one that gets saved if storage runs out halfway.
@@ -421,6 +516,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     private companion object {
         const val TAG = "ToyCam"
+
+        /** Most focus distances the app chooses by itself, and most the user can choose. */
+        const val MOST_FOUND = 3
+        const val MOST_PICKED = 5
 
         /** Photos per press when avoiding blinks. */
         const val TAKES = 3

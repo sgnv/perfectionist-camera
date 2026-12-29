@@ -63,6 +63,18 @@ class FocusPlannerTest {
     }
 
     @Test
+    fun chosenPointsAreAllUsedStartingWithTheFirst() {
+        assertEquals(listOf(4f, 2f, 0.5f, 9f), FocusPlanner.fromPoints(listOf(4f, 9f, 0.5f, 2f), 0.4f))
+        assertEquals(listOf(3f, 3.3f), FocusPlanner.fromPoints(listOf(3f, 3.3f), 0.4f))
+        assertEquals(listOf(2f), FocusPlanner.fromPoints(listOf(2f), 0.4f))
+    }
+
+    @Test
+    fun chosenPointsAtTheSameDistanceShareOnePhoto() {
+        assertEquals(listOf(2f, 6f), FocusPlanner.fromPoints(listOf(2f, 2.05f, 6f, 5.95f), 0.4f))
+    }
+
+    @Test
     fun smallFarBackgroundIsNotForgotten() {
         val stops = plan(List(150) { if (it < 8) 0.5f else 4.5f + (it - 8) * 5.5f / 141 }, 10f)
         assertTrue("$stops", stops.any { it < 1.2f } && stops.any { it > 7.5f })

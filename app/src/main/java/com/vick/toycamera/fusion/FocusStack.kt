@@ -30,7 +30,7 @@ object FocusStack {
         while (images.isNotEmpty()) {
             val source = images.removeAt(0)
             require(source.width == w && source.height == h) { "Pictures differ in size" }
-            val t = Aligner.align(refPyramid, Aligner.Pyramid(Gray(w, h, source.y)), zoom = true)
+            val t = Aligner.alignFocus(refPyramid, Aligner.Pyramid(Gray(w, h, source.y)))
             if (t != null) {
                 val warped = Warper.warp(source, t)
                 val half = Gray(w, h, warped.y).half()
