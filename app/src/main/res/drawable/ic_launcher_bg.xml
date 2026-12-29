@@ -1,1 +1,4 @@
-<shape xmlns:android="http://schemas.android.com/apk/res/android"><solid android:color="#1F3A4D" /></shape>
+<!-- Only seen if a launcher moves the picture on top, which fills the whole icon. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <gradient android:angle="270" android:startColor="#4A829F" android:centerColor="#265176" android:endColor="#0D2547" />
+</shape>
